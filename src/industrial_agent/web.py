@@ -1,9 +1,9 @@
 """
-A public chat page for the agent: a Gradio app meant to run on a Hugging Face
-Space and be embedded in a web page.
+A chat page for the agent: the Gradio app the demo video is recorded from.
 
-`build_app()` returns the page; a Space's `app.py` only needs
-`build_app().launch()`. Each answer streams in as it happens, and every tool
+Launched from a Colab cell with `build_app().launch(share=True)`, which prints
+a temporary public link that lasts while the runtime runs. It would also run
+unchanged on any Python host. Each answer streams in as it happens, and every tool
 call the model makes shows up as a collapsible step above the answer, so a
 visitor sees the agent work rather than just the result.
 
@@ -17,9 +17,9 @@ Before touching this, know that:
     steps are not replayed - only the text of each question and answer.
   - Any message carrying `metadata` is page furniture (a tool step, a notice,
     an error), not part of the conversation, and is skipped on replay.
-  - The question limit and the private API are speed bumps, not protection.
-    A spending limit on the Anthropic account is what actually caps the cost
-    of a public page.
+  - The question limit and the private API are speed bumps for while the
+    share link is live, not protection. A spending limit on the Anthropic
+    account is what actually caps the cost.
 """
 
 from __future__ import annotations
