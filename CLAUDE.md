@@ -75,6 +75,20 @@
 - `eval/queries.jsonl` is hand-labelled and committed (it's exempt from the
   `*.jsonl` ignore). Don't generate questions into it.
 
+## Showcase (how the project is presented)
+- No live hosting. Gradio Spaces now need a paid plan, and free hosts can't
+  hold the RAG models, so the public face is a recorded demo, not a URL.
+- Deliverables:
+  1. A 60-90 s screen recording of the full agent (sensor tools + handbook
+     search) running in Colab, through the chat page in `web.py` launched
+     with `share=True`. It ends on a question that needs both sources.
+  2. One committed markdown transcript (`demo_transcript.md`, written by
+     `Chat.save`) with far more questions than the video, handbook answers
+     and refusals included.
+  3. The repo itself: notebooks saved with output, a README that covers v2,
+     a filled-in `eval/queries.jsonl` and the ablation results.
+- Everything must run on a standard Colab runtime from a fresh clone.
+
 ## Constraints
 <!-- fill in once the structure exists — the untestable boundaries,
      the config approach, anything you had to decide rather than default to -->
