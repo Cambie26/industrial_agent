@@ -24,6 +24,8 @@ rag = [
     "numpy>=1.26",
     "gradio>=5.0",
 ]
+# Public chat page for a Hugging Face Space (`industrial_agent.web`).
+web = ["gradio>=6.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
