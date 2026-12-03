@@ -13,6 +13,10 @@ section, subsection, page range and engine_type. Its text starts with the
 heading path ("Turbine Engine Maintenance > Turbine Blade Inspection") so
 BM25 and the embeddings both see the context.
 
+`window_chunks` is the naive baseline for the evaluation's `naive_parse`
+variant: fixed word windows per page, no headings, engine type by keyword
+count. Keep it naive.
+
 Before touching this, know that engine_type is sticky: a level 1 heading
 that names an engine type switches it, and everything after inherits it
 until the next switch. In Chapter 10 that makes pages 1-43 reciprocating
@@ -255,4 +259,37 @@ def chunk_blocks(blocks: list[Block]) -> list[Chunk]:
         else:
             pending.append(block)
     flush_text()
+    return chunks
+
+
+def window_chunks(
+    blocks: list[Block], window_words: int = MAX_CHUNK_WORDS
+) -> list[Chunk]:
+    """Cut each block into fixed windows of `window_words` words: the naive
+    baseline, with no sections and engine type by keyword count alone.
+
+    Meant for the one-block-per-page output of `parse_pdf(table_aware=False)`.
+    """
+    if window_words < 1:
+        raise ValueError(f"window_words must be at least 1, got {window_words}.")
+    chunks: list[Chunk] = []
+
+    # Slide a fixed window over each block's words; no regard for structure.
+    for block in blocks:
+        words = block.text.split()
+        for start in range(0, len(words), window_words):
+            text = " ".join(words[start:start + window_words])
+            chunks.append(Chunk(
+                chunk_id=(f"ch{block.chapter:02d}-p{block.page:03d}"
+                          f"-w{start // window_words:02d}"),
+                text=text,
+                source=block.source,
+                chapter=block.chapter,
+                section="",
+                subsection="",
+                page=block.page,
+                page_end=block.page,
+                kind="text",
+                engine_type=tag_engine_type(text),
+            ))
     return chunks
