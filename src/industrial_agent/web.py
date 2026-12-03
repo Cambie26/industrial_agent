@@ -16,7 +16,12 @@ Before touching this, know that:
     history Gradio passes in, so visitors never share a conversation. Tool
     steps are not replayed - only the text of each question and answer.
   - Any message carrying `metadata` is page furniture (a tool step, a notice,
-    an error), not part of the conversation, and is skipped on replay.
+    an error, the list of handbook sources), not part of the conversation,
+    and is skipped on replay.
+  - With `build_app(handbook_dir=...)` the agent can search the handbook.
+    Searches show as their own steps with the passages rendered as markdown,
+    and the pages an answer cites are listed under it. That list only covers
+    citations that match a passage found in the same answer's searches.
   - The question limit and the private API are speed bumps for while the
     share link is live, not protection. A spending limit on the Anthropic
     account is what actually caps the cost.
@@ -25,16 +30,16 @@ Before touching this, know that:
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
-from functools import lru_cache
+from functools import lru_cache, partial
+from pathlib import Path
 from typing import Any
 
 from .agent import MODEL, Agent, build_client
-from .data import download, load_failed, load_fleet
-from .health import build_baseline
-from .tools import FleetTools
+from .tools import DOCS_TOOL, HIT_HEADING_PATTERN, FleetTools, load_tools
 
-# Set this variable on the Space to run a different model than the agent's
+# Set this environment variable to run a different model than the agent's
 # default, without a code change.
 MODEL_VARIABLE = "INDUSTRIAL_AGENT_MODEL"
 
@@ -51,11 +56,24 @@ DESCRIPTION = (
     "(FD001). Claude decides which tools to call; open each step to see what "
     "it asked for and what came back."
 )
+HANDBOOK_DESCRIPTION = (
+    " It can also search the FAA Powerplant Handbook, and cites chapter and "
+    "page for anything it takes from it."
+)
 EXAMPLES = [
     "Which engines need attention?",
     "How worn is unit 76, and what's driving it?",
     "Compare units 34 and 81. Which should be inspected first?",
 ]
+HANDBOOK_EXAMPLES = [
+    "Engine 34 shows HPC degradation. What inspection applies, and how urgent "
+    "is it?",
+    "What does the handbook say about compressor washing?",
+    *EXAMPLES[:2],
+]
+
+# Run once at start-up so the search models are loaded before the first visitor.
+WARM_UP_QUERY = "compressor inspection"
 
 TOO_LONG_NOTICE = (
     f"Please keep questions under {MAX_QUESTION_CHARACTERS} characters."
@@ -71,11 +89,14 @@ def model_name() -> str:
     return os.environ.get(MODEL_VARIABLE) or MODEL
 
 
-@lru_cache(maxsize=1)
-def fleet_tools() -> FleetTools:
-    """The fleet tools, built once per process. Downloads the data on first use."""
-    download()
-    return FleetTools(load_fleet(), build_baseline(load_failed()))
+@lru_cache(maxsize=2)
+def fleet_tools(handbook_dir: str | None = None) -> FleetTools:
+    """The tools, built once per process and handbook folder.
+
+    Downloads the fleet data on first use; `handbook_dir` None leaves the
+    handbook tool out.
+    """
+    return load_tools(handbook_dir)
 
 
 @lru_cache(maxsize=1)
@@ -137,6 +158,42 @@ def notice(text: str, title: str = "Note") -> dict[str, Any]:
     return {"role": "assistant", "content": text, "metadata": {"title": title}}
 
 
+def step_title(tool_name: str, tool_input: dict[str, Any], call_text: str) -> str:
+    """The label on a tool step: the search query for handbook searches."""
+    if tool_name == DOCS_TOOL:
+        return f'Handbook search: "{tool_input.get("query", "")}"'
+    return f"Tool call: {call_text}"
+
+
+def step_content(tool_name: str, output: str) -> str:
+    """A tool's output as shown in its step: handbook passages as markdown,
+    everything else as a fixed-width block."""
+    if tool_name == DOCS_TOOL:
+        return output
+    return f"```\n{output}\n```"
+
+
+def cited_sources(answer: str, search_outputs: list[str]) -> list[tuple[str, str]]:
+    """The (citation, section) pairs from this turn's searches that the answer
+    cites, in the order the searches found them, without repeats."""
+    sources: dict[str, str] = {}
+    for output in search_outputs:
+        for match in HIT_HEADING_PATTERN.finditer(output):
+            citation = match["citation"]
+            # "p. 10-5" must not match inside "p. 10-59", so the citation
+            # can't be followed by another digit or page-range dash.
+            cited = re.search(re.escape(citation) + r"(?![\d-])", answer)
+            if cited and citation not in sources:
+                sources[citation] = match["heading"]
+    return list(sources.items())
+
+
+def sources_notice(sources: list[tuple[str, str]]) -> dict[str, Any]:
+    """The "Handbook sources" list shown under an answer."""
+    lines = [f"- **{citation}** - {heading}" for citation, heading in sources]
+    return notice("\n".join(lines), title="Handbook sources")
+
+
 def respond(
     question: str,
     history: list[dict[str, Any]],
@@ -179,6 +236,7 @@ def respond(
 
     reply: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
+    search_outputs: list[str] = []
 
     # Turn each agent event into a chat message, re-sending the whole reply
     # each time so the page redraws it as it grows.
@@ -188,7 +246,9 @@ def respond(
                 step = {
                     "role": "assistant",
                     "content": "",
-                    "metadata": {"title": f"Tool call: {event.text}",
+                    "metadata": {"title": step_title(event.detail["name"],
+                                                     event.detail["input"],
+                                                     event.text),
                                  "status": "pending"},
                 }
                 steps.append(step)
@@ -197,12 +257,18 @@ def respond(
                 # Results arrive in call order, so fill the oldest open step.
                 open_step = next(step for step in steps
                                  if step["metadata"]["status"] == "pending")
-                open_step["content"] = f"```\n{event.text}\n```"
+                open_step["content"] = step_content(event.detail["name"],
+                                                    event.text)
                 open_step["metadata"]["status"] = "done"
                 if event.detail.get("is_error"):
                     open_step["metadata"]["log"] = "failed"
+                elif event.detail["name"] == DOCS_TOOL:
+                    search_outputs.append(event.text)
             elif event.kind == "answer":
                 reply.append({"role": "assistant", "content": event.text})
+                sources = cited_sources(event.text, search_outputs)
+                if sources:
+                    reply.append(sources_notice(sources))
             elif event.kind == "error":
                 reply.append(notice(event.text, title="No answer"))
             else:
@@ -217,22 +283,27 @@ def respond(
         yield reply
 
 
-def build_app() -> Any:
+def build_app(handbook_dir: str | Path | None = None) -> Any:
     """The chat page, ready to `.launch()`.
 
-    Loads the fleet and checks for an API key up front, so a missing secret
-    fails in the Space's logs at start-up rather than on the first question.
+    Loads the fleet (and the handbook, with its search models, when
+    `handbook_dir` is given) and checks for an API key up front, so a missing
+    secret or index fails at start-up rather than on the first question.
     """
     import gradio as gr
 
-    fleet_tools()
+    tools = fleet_tools(str(handbook_dir) if handbook_dir is not None else None)
     shared_client()
+    has_handbook = tools.handbook is not None
+    if has_handbook:
+        tools.search_maintenance_docs(WARM_UP_QUERY)
 
+    description = DESCRIPTION + (HANDBOOK_DESCRIPTION if has_handbook else "")
     return gr.ChatInterface(
-        fn=respond,
+        fn=partial(respond, tools=tools),
         title=TITLE,
-        description=f"{DESCRIPTION}\n\nModel: `{model_name()}`",
-        examples=EXAMPLES,
+        description=f"{description}\n\nModel: `{model_name()}`",
+        examples=HANDBOOK_EXAMPLES if has_handbook else EXAMPLES,
         chatbot=gr.Chatbot(height=560, placeholder=DESCRIPTION),
         concurrency_limit=CONCURRENT_QUESTIONS,
         api_visibility="private",

@@ -3,11 +3,20 @@ swap in tests/fixtures/ch10_sample.pdf once it exists. Chunk tests build
 blocks by hand, and index tests use a fake embedder, so no model download.
 """
 
+import dataclasses
 import importlib
 from pathlib import Path
 
 import pytest
-from eval.run_eval import ABLATIONS, FULL_PIPELINE, load_queries, recall_at_k
+from eval.run_eval import (
+    ABLATIONS,
+    FULL_PIPELINE,
+    K_VALUES,
+    check_labels,
+    load_queries,
+    recall_at_k,
+    run_ablations,
+)
 
 from industrial_agent.retrieval import chunk
 from industrial_agent.retrieval.chunk import (
@@ -15,6 +24,7 @@ from industrial_agent.retrieval.chunk import (
     table_pieces,
     tag_engine_type,
     tidy_table,
+    window_chunks,
 )
 from industrial_agent.retrieval.parse import (
     Block,
@@ -221,6 +231,50 @@ def test_engine_type_sticks_until_the_next_section_that_names_one(chapter_chunks
                             "turbine", "turbine"]
 
 
+def section_engine_types(blocks) -> dict[str, str]:
+    """Section name -> engine type of its first chunk."""
+    types: dict[str, str] = {}
+    for item in chunk_blocks(blocks):
+        types.setdefault(item.section, item.engine_type)
+    return types
+
+
+def test_a_decisive_vote_overrides_the_inherited_engine_type():
+    jet_text = "The turbofan thrust reverser blocks fan air at the nozzle. " * 5
+    types = section_engine_types([
+        make_block("heading", "Reciprocating Engine Exhaust Systems", 1, level=1),
+        make_block("text", "Exhaust leaves each cylinder.", 1),
+        make_block("heading", "Engine Noise Suppression", 2, level=1),
+        make_block("text", jet_text, 2),
+    ])
+    assert types["Engine Noise Suppression"] == "turbine"
+
+
+def test_a_thin_or_close_vote_keeps_the_inherited_engine_type():
+    types = section_engine_types([
+        make_block("heading", "Reciprocating Engine Overhaul", 1, level=1),
+        make_block("text", "Overhaul each cylinder.", 1),
+        make_block("heading", "Disassembly", 2, level=1),
+        make_block("text", "The compressor and turbine of the turbocharger.", 2),
+        make_block("heading", "Fuel Injection", 3, level=1),
+        make_block("text",
+                   "turbine nozzle compressor " * 4 + "piston cylinder " * 3, 3),
+    ])
+    assert types["Disassembly"] == "reciprocating"
+    assert types["Fuel Injection"] == "reciprocating"
+
+
+def test_headings_name_engine_types_without_saying_engine():
+    types = section_engine_types([
+        make_block("heading", "Thrust Reversers", 1, level=1),
+        make_block("text", "Blocker doors deploy.", 1),
+        make_block("heading", "Exhaust Systems with Turbocharger", 2, level=1),
+        make_block("text", "The turbine drives the compressor. " * 5, 2),
+    ])
+    assert types == {"Thrust Reversers": "turbine",
+                     "Exhaust Systems with Turbocharger": "reciprocating"}
+
+
 def test_captions_join_their_section_and_widen_its_page_range(chapter_chunks):
     blade_chunk = chapter_chunks[3]
     assert "Figure 10-64" in blade_chunk.text
@@ -278,6 +332,15 @@ def test_long_tables_split_by_rows_and_repeat_the_header(monkeypatch):
     assert sum(piece.count("| Fault") for piece in pieces) == 6
 
 
+def test_table_pieces_count_the_column_separators_towards_the_cap(monkeypatch):
+    monkeypatch.setattr(chunk, "MAX_CHUNK_WORDS", 40)
+    rows = "\n".join(f"| {i} | a | b | c | d |" for i in range(10))
+    header = "| N | A | B | C | D |\n| --- | --- | --- | --- | --- |\n"
+    pieces = table_pieces(header + rows)
+    assert len(pieces) > 1
+    assert all(len(piece.split()) <= 40 for piece in pieces)
+
+
 def test_chunk_blocks_fails_loudly_without_section_headings():
     with pytest.raises(ValueError, match="No section headings"):
         chunk_blocks([make_block("text", "Just prose.")])
@@ -331,14 +394,42 @@ def test_build_index_rejects_duplicate_chunk_ids(tmp_path, chapter_chunks):
 
 
 def test_recall_at_k_counts_a_hit_only_within_the_top_k():
-    retrieved = [(10, "Inspection"), (10, "Troubleshooting"), (9, "Ignition")]
-    assert recall_at_k(retrieved, (10, "Troubleshooting"), k=2) == 1.0
-    assert recall_at_k(retrieved, (9, "Ignition"), k=2) == 0.0
+    hits = [scored_hit(0.9, page=40), scored_hit(0.8, page=59),
+            scored_hit(0.7, page=12)]
+    assert recall_at_k(hits, chapter=10, page=59, k=2) == 1.0
+    assert recall_at_k(hits, chapter=10, page=12, k=2) == 0.0
+    assert recall_at_k(hits, chapter=9, page=59, k=2) == 0.0
+
+
+def test_recall_at_k_counts_a_page_inside_a_hits_page_range():
+    spanning_hit = scored_hit(0.9, page=59)
+    spanning_hit.chunk.page_end = 61
+    assert recall_at_k([spanning_hit], chapter=10, page=60, k=1) == 1.0
+    assert recall_at_k([spanning_hit], chapter=10, page=62, k=1) == 0.0
 
 
 def test_recall_at_k_rejects_k_below_one():
     with pytest.raises(ValueError):
-        recall_at_k([], (10, "Inspection"), k=0)
+        recall_at_k([], chapter=10, page=59, k=0)
+
+
+def test_check_labels_fails_loudly_on_an_answerable_question_without_a_page():
+    unlabelled = {"id": "q07", "question": "?", "source_chapter": 10,
+                  "source_section": "Inspection", "source_page": None,
+                  "needs_data": False, "answerable": True}
+    with pytest.raises(ValueError, match="q07"):
+        check_labels([unlabelled])
+    check_labels([{**unlabelled, "answerable": False}])
+
+
+def test_window_chunks_cut_fixed_windows_with_no_sections():
+    page_text = words(650, "turbine")
+    windows = window_chunks([make_block("text", page_text, page=3)], window_words=300)
+
+    assert [len(window.text.split()) for window in windows] == [300, 300, 50]
+    assert len({window.chunk_id for window in windows}) == 3
+    assert all(window.section == "" and window.page == 3 for window in windows)
+    assert all(window.engine_type == "turbine" for window in windows)
 
 
 def test_every_ablation_switches_off_a_real_pipeline_setting():
@@ -574,3 +665,48 @@ def test_app_builds_without_launching(search_index):
     from industrial_agent.retrieval.app import build_app
 
     assert build_app(search_index) is not None
+
+
+def eval_query(query_id: str, question: str, page: int | None,
+               answerable: bool = True) -> dict:
+    """A labelled question in the eval/queries.jsonl format, chapter 10."""
+    return {"id": query_id, "question": question,
+            "source_chapter": 10 if answerable else None,
+            "source_section": "Section" if answerable else None,
+            "source_page": page, "needs_data": False, "answerable": answerable}
+
+
+def test_run_ablations_scores_every_variant_on_its_own_index(search_index):
+    queries = [eval_query("q01", "High EGT troubleshooting", page=2),
+               eval_query("q02", "Fan blade bolt torque", page=None,
+                          answerable=False)]
+    # The baseline index holds the same chunks, moved to a page nobody labelled.
+    moved_chunks = [dataclasses.replace(each_chunk, page=99, page_end=99)
+                    for each_chunk in search_index.chunks]
+    naive_index = dataclasses.replace(search_index, chunks=moved_chunks)
+
+    rows = {row["variant"]: row
+            for row in run_ablations(queries, search_index, naive_index)}
+
+    assert list(rows) == list(ABLATIONS)
+    assert rows["full"]["answerable"] == 1 and rows["full"]["unanswerable"] == 1
+    assert rows["full"]["recall@1"] == 1.0
+    assert rows["naive_parse"][f"recall@{max(K_VALUES)}"] == 0.0
+    assert rows["no_rerank"]["refuses_unanswerable"] is None
+
+
+def test_run_ablations_reports_how_the_refusal_rule_does(search_index, monkeypatch):
+    search_module = importlib.import_module("industrial_agent.retrieval.search")
+    # This reranker only likes EGT passages when the question is about EGT.
+    monkeypatch.setattr(search_module, "cross_encoder",
+                        lambda model_name: lambda query, passages: [
+                            5.0 if "EGT" in passage and "EGT" in query else -5.0
+                            for passage in passages])
+    queries = [eval_query("q01", "High EGT troubleshooting", page=2),
+               eval_query("q02", "Fan blade bolt torque", page=None,
+                          answerable=False)]
+
+    full = run_ablations(queries, search_index, search_index)[0]
+
+    assert full["refuses_unanswerable"] == 1.0
+    assert full["refuses_answerable"] == 0.0

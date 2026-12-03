@@ -3,9 +3,16 @@ Download the FAA Powerplant Handbook chapters into `data/raw/`, one PDF each.
 
 Run from the repo root in Colab: `!cd repo && python scripts/download_corpus.py`.
 
-`CHAPTER_URLS` is empty until the chapter links (and the FAA licence) have
-been checked by hand. Until then, upload the chapter PDFs to `data/raw/`
-directly, named with their chapter number (`ch10.pdf`).
+The corpus is the whole handbook: 11 chapters, 437 pages, about 200 MB.
+Most chapters cover both engine families; Chapter 10, Engine
+Maintenance and Operation, is the one the turbofan questions lean on. FAA
+handbooks are works of the US federal government, so they are in the public
+domain in the US.
+
+The FAA's handbook index now links one combined 215 MB PDF for both
+volumes; the per-chapter files below still resolve on faa.gov but aren't
+linked from it, so if one starts returning 404, download the combined PDF
+and upload the chapter to `data/raw/` by hand as `ch<NN>.pdf`.
 """
 
 from __future__ import annotations
@@ -16,8 +23,22 @@ from pathlib import Path
 
 RAW_DIR = Path("data/raw")
 
-# Chapter number -> PDF URL on faa.gov. Fill in once checked.
-CHAPTER_URLS: dict[int, str] = {}
+FAA_FILES = "https://www.faa.gov/sites/faa.gov/files/"
+
+# Chapter number -> PDF URL on faa.gov. Checked December 2026.
+CHAPTER_URLS: dict[int, str] = {
+    1: FAA_FILES + "03_amtp_ch1.pdf",
+    2: FAA_FILES + "04_amtp_ch2.pdf",
+    3: FAA_FILES + "05_amtp_ch3.pdf",
+    4: FAA_FILES + "06_amtp_ch4.pdf",
+    5: FAA_FILES + "07_amtp_ch5.pdf",
+    6: FAA_FILES + "08_amtp_ch6.pdf",
+    7: FAA_FILES + "09_amtp_ch7.pdf",
+    8: FAA_FILES + "10_amtp_ch8.pdf",
+    9: FAA_FILES + "11_amtp_ch9.pdf",
+    10: FAA_FILES + "12_amtp_ch10_0.pdf",
+    11: FAA_FILES + "13_amtp_ch11.pdf",
+}
 
 
 def download(raw_dir: Path, overwrite: bool = False) -> list[Path]:

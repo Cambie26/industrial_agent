@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from industrial_agent.agent import Agent
+from industrial_agent.agent import HANDBOOK_RULES, SYSTEM, Agent
 
 
 def text(s):
@@ -146,3 +146,15 @@ def test_build_client_without_key(monkeypatch):
     monkeypatch.setattr(agent_module, "resolve_api_key", lambda: None)
     with pytest.raises(RuntimeError, match="No API key"):
         agent_module.build_client()
+
+
+def test_handbook_rules_join_the_prompt_only_with_the_handbook(tools, handbook_tools):
+    assert agent_with([], tools).system == SYSTEM
+    assert agent_with([], handbook_tools).system == SYSTEM + HANDBOOK_RULES
+
+
+def test_request_offers_the_handbook_tool_when_loaded(handbook_tools):
+    agent = agent_with([reply([text("Fine.")], "end_turn")], handbook_tools)
+    list(agent.run("How is unit 1?"))
+    offered = {schema["name"] for schema in agent.client.calls[0]["tools"]}
+    assert "search_maintenance_docs" in offered

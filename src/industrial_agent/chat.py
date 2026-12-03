@@ -12,9 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .agent import Agent, Event
-from .data import download, load_failed, load_fleet
-from .health import build_baseline
-from .tools import FleetTools
+from .tools import load_tools
 
 RULE = "-" * 72
 TRANSCRIPT_TITLE = "# Industrial agent - demo transcript"
@@ -74,17 +72,22 @@ class Chat:
         return ["", event.text]
 
 
-def default_chat(show_tool_output: bool = True, **agent_kwargs) -> Chat:
+def default_chat(
+    show_tool_output: bool = True,
+    handbook_dir: str | Path | None = None,
+    **agent_kwargs,
+) -> Chat:
     """Download the data, calibrate, wire up the agent. One call to start.
 
     Args:
         show_tool_output: bool - print each tool result, not just the call.
+        handbook_dir: str | Path | None - the handbook index folder (in Colab,
+            "repo/data/index"); None leaves the handbook tool out.
         **agent_kwargs: Any - passed straight to `Agent` (client, model,
             system, max_turns, max_tokens).
 
     Returns:
         Chat - ready to take questions.
     """
-    download()
-    tools = FleetTools(load_fleet(), build_baseline(load_failed()))
+    tools = load_tools(handbook_dir)
     return Chat(Agent(tools, **agent_kwargs), show_tool_output=show_tool_output)

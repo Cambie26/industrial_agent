@@ -8,6 +8,10 @@ cycle is worth reading.
 
 `Agent.run()` yields events rather than printing. The notebook renders them;
 tests assert on them.
+
+The tools and the system prompt both follow `FleetTools`: when it carries a
+handbook index, the agent is offered `search_maintenance_docs` and the prompt
+gains HANDBOOK_RULES. Without one, neither mentions the handbook.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .tools import TOOL_SCHEMAS, FleetTools
+from .tools import FleetTools
 
 MODEL = "claude-opus-5"
 MAX_TURNS = 8
@@ -32,6 +36,29 @@ unit numbers - if a tool cannot give you something, say so plainly.
 Engineers want a judgement, not a data dump. Lead with the answer, then the
 evidence. Keep it short. If a reading is ambiguous, say what would settle it.
 """
+
+HANDBOOK_RULES = """
+You can also search the FAA Powerplant Handbook with search_maintenance_docs.
+
+Use the fleet tools for what an engine is doing and the handbook for what to
+do about it: inspections, procedures, intervals, causes, limits. A question
+about a specific engine and what to do about it usually needs both.
+
+Every statement you take from the handbook ends with its citation exactly as
+the tool gives it, e.g. (Ch. 10, p. 10-59). If the tool says the handbook has
+nothing relevant, say the handbook doesn't cover it - do not fill the gap from
+general knowledge. If it says coverage is thin, say so and use only what the
+passages state.
+
+The handbook is general guidance for turbine engines, not a manual for these
+engines. The wear index measures overall degradation; it does not say which
+component is degraded, so don't claim it does.
+"""
+
+
+def system_prompt(handbook: bool) -> str:
+    """The system prompt, with the handbook rules added when the tool exists."""
+    return SYSTEM + HANDBOOK_RULES if handbook else SYSTEM
 
 EventKind = Literal["question", "tool_call", "tool_result", "answer", "error"]
 
@@ -83,7 +110,7 @@ class Agent:
         tools: FleetTools - the fleet the agent can query.
         client: Any | None - an Anthropic client, or None to build one.
         model: str - model ID to call.
-        system: str - system prompt.
+        system: str | None - system prompt, or None to build it from the tools.
         max_turns: int - how many model turns before giving up on an answer.
         max_tokens: int - output token cap per turn.
     """
@@ -93,14 +120,15 @@ class Agent:
         tools: FleetTools,
         client: Any | None = None,
         model: str = MODEL,
-        system: str = SYSTEM,
+        system: str | None = None,
         max_turns: int = MAX_TURNS,
         max_tokens: int = MAX_TOKENS,
     ) -> None:
         self.tools = tools
         self.client = client if client is not None else build_client()
         self.model = model
-        self.system = system
+        self.system = (system if system is not None
+                       else system_prompt(tools.handbook is not None))
         self.max_turns = max_turns
         self.max_tokens = max_tokens
         self.messages: list[dict[str, Any]] = []
@@ -129,7 +157,7 @@ class Agent:
                 model=self.model,
                 max_tokens=self.max_tokens,
                 system=self.system,
-                tools=TOOL_SCHEMAS,
+                tools=self.tools.schemas,
                 messages=self.messages,
             )
             self.messages.append(
