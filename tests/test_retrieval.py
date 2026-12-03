@@ -231,6 +231,50 @@ def test_engine_type_sticks_until_the_next_section_that_names_one(chapter_chunks
                             "turbine", "turbine"]
 
 
+def section_engine_types(blocks) -> dict[str, str]:
+    """Section name -> engine type of its first chunk."""
+    types: dict[str, str] = {}
+    for item in chunk_blocks(blocks):
+        types.setdefault(item.section, item.engine_type)
+    return types
+
+
+def test_a_decisive_vote_overrides_the_inherited_engine_type():
+    jet_text = "The turbofan thrust reverser blocks fan air at the nozzle. " * 5
+    types = section_engine_types([
+        make_block("heading", "Reciprocating Engine Exhaust Systems", 1, level=1),
+        make_block("text", "Exhaust leaves each cylinder.", 1),
+        make_block("heading", "Engine Noise Suppression", 2, level=1),
+        make_block("text", jet_text, 2),
+    ])
+    assert types["Engine Noise Suppression"] == "turbine"
+
+
+def test_a_thin_or_close_vote_keeps_the_inherited_engine_type():
+    types = section_engine_types([
+        make_block("heading", "Reciprocating Engine Overhaul", 1, level=1),
+        make_block("text", "Overhaul each cylinder.", 1),
+        make_block("heading", "Disassembly", 2, level=1),
+        make_block("text", "The compressor and turbine of the turbocharger.", 2),
+        make_block("heading", "Fuel Injection", 3, level=1),
+        make_block("text",
+                   "turbine nozzle compressor " * 4 + "piston cylinder " * 3, 3),
+    ])
+    assert types["Disassembly"] == "reciprocating"
+    assert types["Fuel Injection"] == "reciprocating"
+
+
+def test_headings_name_engine_types_without_saying_engine():
+    types = section_engine_types([
+        make_block("heading", "Thrust Reversers", 1, level=1),
+        make_block("text", "Blocker doors deploy.", 1),
+        make_block("heading", "Exhaust Systems with Turbocharger", 2, level=1),
+        make_block("text", "The turbine drives the compressor. " * 5, 2),
+    ])
+    assert types == {"Thrust Reversers": "turbine",
+                     "Exhaust Systems with Turbocharger": "reciprocating"}
+
+
 def test_captions_join_their_section_and_widen_its_page_range(chapter_chunks):
     blade_chunk = chapter_chunks[3]
     assert "Figure 10-64" in blade_chunk.text
@@ -286,6 +330,15 @@ def test_long_tables_split_by_rows_and_repeat_the_header(monkeypatch):
     assert all(piece.startswith("| Trouble | Remedy |\n| --- | --- |\n")
                for piece in pieces)
     assert sum(piece.count("| Fault") for piece in pieces) == 6
+
+
+def test_table_pieces_count_the_column_separators_towards_the_cap(monkeypatch):
+    monkeypatch.setattr(chunk, "MAX_CHUNK_WORDS", 40)
+    rows = "\n".join(f"| {i} | a | b | c | d |" for i in range(10))
+    header = "| N | A | B | C | D |\n| --- | --- | --- | --- | --- |\n"
+    pieces = table_pieces(header + rows)
+    assert len(pieces) > 1
+    assert all(len(piece.split()) <= 40 for piece in pieces)
 
 
 def test_chunk_blocks_fails_loudly_without_section_headings():

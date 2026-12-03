@@ -17,11 +17,19 @@ BM25 and the embeddings both see the context.
 variant: fixed word windows per page, no headings, engine type by keyword
 count. Keep it naive.
 
-Before touching this, know that engine_type is sticky: a level 1 heading
-that names an engine type switches it, and everything after inherits it
-until the next switch. In Chapter 10 that makes pages 1-43 reciprocating
-and 44-65 turbine, which keyword counting per chunk gets wrong for generic
-sections like "Engine Ratings".
+Before touching this, know that engine_type is decided per level 1 section,
+in this order, and is sticky:
+  1. A heading that names an engine type sets it ("Turbine Engine Inlet
+     Systems", and "Thrust Reversers" or "Exhaust Systems with Turbocharger",
+     whose subjects belong to one type without saying so).
+  2. Otherwise the section's own text votes, if the vote is decisive: at
+     least SECTION_VOTE_MIN_HITS keywords and SECTION_VOTE_RATIO times the
+     other side. That catches jet topics that follow a reciprocating section.
+  3. Otherwise the section inherits the type of the one before.
+Inheriting is what keeps a generic section like "Engine Ratings" or
+"Disassembly" with its neighbours; keyword counting per chunk gets those
+wrong. A turbine section tagged reciprocating is the costly mistake - the
+turbine filter hides it - so the vote is strict rather than eager.
 """
 
 from __future__ import annotations
@@ -49,9 +57,19 @@ RECIPROCATING_KEYWORDS = (
 )
 
 # A level 1 heading containing one of these switches the sticky engine type.
+# Turbochargers and superchargers are reciprocating parts, though their text
+# is full of "turbine" and "compressor"; the reciprocating pattern is checked
+# first so they land there.
 TURBINE_HEADING_PATTERN = re.compile(
-    r"\bturbo(?:fan|jet|prop|shaft)\b|\bturbine\b", re.IGNORECASE)
-RECIPROCATING_HEADING_PATTERN = re.compile(r"\breciprocating\b", re.IGNORECASE)
+    r"\bturbo(?:fan|jet|prop|shaft)\b|\bturbine\b|\bthrust revers|\bafterburn",
+    re.IGNORECASE)
+RECIPROCATING_HEADING_PATTERN = re.compile(
+    r"\breciprocating\b|turbo-?charg|supercharg", re.IGNORECASE)
+
+# A section whose heading names no engine type takes one from its own text
+# only when one side has this many keyword hits and this many times the other.
+SECTION_VOTE_MIN_HITS = 8
+SECTION_VOTE_RATIO = 3
 
 # Splits a markdown table row on pipes that aren't escaped.
 CELL_SEPARATOR = re.compile(r"(?<!\\)\|")
@@ -111,6 +129,20 @@ def heading_engine_type(heading: str) -> EngineType | None:
     return None
 
 
+def section_engine_type(text: str) -> EngineType | None:
+    """Engine type a whole section's text decisively points to, or None if
+    the vote is too close or too thin to override the inherited type."""
+    turbine_hits = keyword_count(text, TURBINE_KEYWORDS)
+    reciprocating_hits = keyword_count(text, RECIPROCATING_KEYWORDS)
+    if (turbine_hits >= SECTION_VOTE_MIN_HITS
+            and turbine_hits >= SECTION_VOTE_RATIO * reciprocating_hits):
+        return "turbine"
+    if (reciprocating_hits >= SECTION_VOTE_MIN_HITS
+            and reciprocating_hits >= SECTION_VOTE_RATIO * turbine_hits):
+        return "reciprocating"
+    return None
+
+
 def split_row(line: str) -> list[str]:
     """Cells of one markdown table row, stripped."""
     return [cell.strip() for cell in CELL_SEPARATOR.split(line.strip())[1:-1]]
@@ -163,7 +195,9 @@ def table_pieces(markdown: str) -> list[str]:
     each repeating the header."""
     header, body = tidy_table(markdown)
     header_lines = [join_row(header), "|" + " --- |" * len(header)]
-    header_words = len(" ".join(header).split())
+    # Rows are measured as written, pipes and all: the separators cost the
+    # embedding model and reranker tokens too, and both stop reading at 512.
+    header_words = len(" ".join(header_lines).split())
 
     pieces: list[str] = []
     current_rows: list[str] = []
@@ -171,7 +205,7 @@ def table_pieces(markdown: str) -> list[str]:
 
     # Add rows until the next one would take the piece over the word cap.
     for row in body:
-        row_words = len(" ".join(row).split())
+        row_words = len(join_row(row).split())
         if current_rows and current_words + row_words > MAX_CHUNK_WORDS:
             pieces.append("\n".join(header_lines + current_rows))
             current_rows, current_words = [], header_words
@@ -244,15 +278,26 @@ def chunk_blocks(blocks: list[Block]) -> list[Chunk]:
                       piece[0].page, piece[-1].page)
         pending.clear()
 
+    # Gather each level 1 section's text up front, so its vote sees all of it.
+    section_texts: dict[int, list[str]] = {}
+    section_start = None
+    for position, block in enumerate(blocks):
+        if block.kind == "heading" and block.level == 1:
+            section_start = position
+        if section_start is not None:
+            section_texts.setdefault(section_start, []).append(block.text)
+
     # Walk the chapter in reading order, closing a chunk at every heading.
-    for block in blocks:
+    for position, block in enumerate(blocks):
         if block.kind == "heading":
             flush_text()
             headings = {level: text for level, text in headings.items()
                         if level < block.level}
             headings[block.level] = block.text
             if block.level == 1:
-                engine_type = heading_engine_type(block.text) or engine_type
+                engine_type = (heading_engine_type(block.text)
+                               or section_engine_type(" ".join(section_texts[position]))
+                               or engine_type)
         elif block.kind == "table":
             for piece in table_pieces(block.text):
                 add_chunk("table", piece, block.page, block.page)
