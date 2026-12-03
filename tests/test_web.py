@@ -132,7 +132,60 @@ def test_blank_question_yields_nothing(tools):
 
 def test_build_app_is_a_chat_interface(monkeypatch, tools):
     gradio = pytest.importorskip("gradio")
-    monkeypatch.setattr(web, "fleet_tools", lambda: tools)
+    monkeypatch.setattr(web, "fleet_tools", lambda handbook_dir=None: tools)
     monkeypatch.setattr(web, "shared_client", lambda: StubClient([]))
 
     assert isinstance(web.build_app(), gradio.ChatInterface)
+
+
+def test_handbook_search_step_is_titled_with_its_query():
+    title = web.step_title("search_maintenance_docs", {"query": "blade nicks"},
+                           'search_maintenance_docs(query="blade nicks")')
+    assert title == 'Handbook search: "blade nicks"'
+    assert web.step_title("assess_health", {"unit": 1},
+                          "assess_health(unit=1)") == "Tool call: assess_health(unit=1)"
+
+
+def test_cited_sources_match_whole_page_numbers_only(handbook_tools):
+    output = handbook_tools.search_maintenance_docs("compressor inspection")
+
+    only_59 = web.cited_sources("Inspect the blades (Ch. 10, p. 10-59).", [output])
+    assert only_59 == [("Ch. 10, p. 10-59", "Compressor Inspection")]
+
+    both = web.cited_sources("Wash it (Ch. 10, p. 10-5) and inspect it "
+                             "(Ch. 10, p. 10-59).", [output])
+    assert [citation for citation, _ in both] == ["Ch. 10, p. 10-59",
+                                                  "Ch. 10, p. 10-5"]
+
+
+def test_cited_sources_ignore_citations_no_search_returned(handbook_tools):
+    output = handbook_tools.search_maintenance_docs("compressor inspection")
+    assert web.cited_sources("See (Ch. 10, p. 10-99).", [output]) == []
+
+
+def test_handbook_answer_shows_its_sources_under_it(handbook_tools):
+    client = StubClient([
+        model_reply([tool_use_block("search_maintenance_docs",
+                                    {"query": "compressor inspection"})],
+                    "tool_use"),
+        model_reply([text_block("Inspect for nicks (Ch. 10, p. 10-59).")],
+                    "end_turn"),
+    ])
+    step, answer, sources = final_reply("What inspection applies?", [],
+                                        handbook_tools, client)
+
+    assert step["metadata"]["title"] == 'Handbook search: "compressor inspection"'
+    assert not step["content"].startswith("```")
+    assert answer["content"] == "Inspect for nicks (Ch. 10, p. 10-59)."
+    assert sources["metadata"]["title"] == "Handbook sources"
+    assert "**Ch. 10, p. 10-59** - Compressor Inspection" in sources["content"]
+
+
+def test_sources_list_is_not_replayed_to_the_model(handbook_tools):
+    history = [
+        {"role": "user", "content": "What inspection applies?"},
+        {"role": "assistant", "content": "Inspect for nicks (Ch. 10, p. 10-59)."},
+        web.sources_notice([("Ch. 10, p. 10-59", "Compressor Inspection")]),
+    ]
+    assert web.prior_turns(history)[-1]["content"] == (
+        "Inspect for nicks (Ch. 10, p. 10-59).")
